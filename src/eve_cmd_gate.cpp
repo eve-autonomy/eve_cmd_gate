@@ -78,6 +78,12 @@ EveCmdGate::EveCmdGate(
     std::bind(&EveCmdGate::onMotionState, this, _1),
     subscribe_option);
 
+  sub_state_machine_ = this->create_subscription<StateMachine>(
+    "/autoware_state_machine/state",
+    rclcpp::QoS{3}.transient_local(),
+    std::bind(&EveCmdGate::onStateMachine, this, _1),
+    subscribe_option);
+
   // Publisher
   pub_state_ = this->create_publisher<eve_cmd_gate_msgs::msg::EngageRequestState>(
   "/eve_cmd_gate/engage_request_state", rclcpp::QoS{1}.transient_local());
@@ -94,9 +100,11 @@ EveCmdGate::EveCmdGate(
   cli_engage_ = this->create_client<tier4_external_api_msgs::srv::Engage>(
     "/api/autoware/set/engage",
     rmw_qos_profile_services_default);
+  // The response callback shares the subscription callback group so that
+  // flags are not accessed concurrently with the subscription callbacks.
   cli_accept_start_ = this->create_client<autoware_adapi_v1_msgs::srv::AcceptStart>(
     "/api/motion/accept_start",
-    rmw_qos_profile_services_default);
+    rmw_qos_profile_services_default, callback_group_subscription_);
 
   // Variable
   operation_state_.mode = OperationModeState::UNKNOWN;
@@ -120,6 +128,8 @@ EveCmdGate::EveCmdGate(
   is_emergency_holding_ = false;
   motion_state_ = MotionState::UNKNOWN;
   sound_done_for_restart_ = false;
+  service_layer_state_ = StateMachine::STATE_UNDEFINED;
+  is_calling_accept_start_ = false;
 }
 
 void EveCmdGate::execEngageProcess(
@@ -254,15 +264,35 @@ void EveCmdGate::onStateSoundDone(
   const StateSoundDone::SharedPtr msg)
 {
   on_sound_done_state_ = msg->state;
-  RCLCPP_INFO(this->get_logger(), "[eve_cmd_gate] onStateSoundDone: %d", on_sound_done_state_);
+  RCLCPP_INFO(
+    this->get_logger(), "[eve_cmd_gate] onStateSoundDone: %d (service_layer_state: %d)",
+    on_sound_done_state_, service_layer_state_);
 
-  // Set flag for STATE_INFORM_RESTART (450) or STATE_INFORM_ENGAGE (301)
-  if (
-    (on_sound_done_state_ == autoware_state_machine_msgs::msg::StateMachine::STATE_INFORM_RESTART) ||
-    (on_sound_done_state_ == autoware_state_machine_msgs::msg::StateMachine::STATE_INFORM_ENGAGE))
-  {
+  if (!msg->done) {
+    return;
+  }
+
+  // Accept sound_done only when it matches the current state of autoware_state_machine.
+  // - STATE_INFORM_ENGAGE (301): autoware_state_machine changes to STATE_INSTRUCT_ENGAGE (304)
+  //   on receiving the same sound_done, and the arrival order of the two topics is not
+  //   guaranteed. Therefore both 301 and 304 are accepted.
+  // - STATE_INFORM_RESTART (450): autoware_state_machine stays 450 while STARTING.
+  const bool is_engage_sound_done =
+    (on_sound_done_state_ == StateMachine::STATE_INFORM_ENGAGE) &&
+    ((service_layer_state_ == StateMachine::STATE_INFORM_ENGAGE) ||
+    (service_layer_state_ == StateMachine::STATE_INSTRUCT_ENGAGE));
+  const bool is_restart_sound_done =
+    (on_sound_done_state_ == StateMachine::STATE_INFORM_RESTART) &&
+    (service_layer_state_ == StateMachine::STATE_INFORM_RESTART);
+
+  if (is_engage_sound_done || is_restart_sound_done) {
     sound_done_for_restart_ = true;
     tryCallAcceptStart();
+  } else {
+    RCLCPP_DEBUG(
+      this->get_logger(),
+      "[eve_cmd_gate] Ignore sound_done: %d (service_layer_state: %d)",
+      on_sound_done_state_, service_layer_state_);
   }
 }
 
@@ -271,6 +301,30 @@ void EveCmdGate::onMotionState(
 {
   motion_state_ = msg->state;
   RCLCPP_DEBUG(this->get_logger(), "[eve_cmd_gate] onMotionState: %d", motion_state_);
+
+  if (motion_state_ == MotionState::STARTING) {
+    // Retry AcceptStart when motion becomes STARTING after the sound has finished.
+    // (e.g. STATE_INSTRUCT_ENGAGE (304) does not change on STOPPED -> STARTING)
+    tryCallAcceptStart();
+  } else {
+    // AcceptStart is meaningless except STARTING. Release the guard in case no response came.
+    is_calling_accept_start_ = false;
+  }
+}
+
+void EveCmdGate::onStateMachine(
+  const StateMachine::SharedPtr msg)
+{
+  service_layer_state_ = msg->service_layer_state;
+  RCLCPP_DEBUG(
+    this->get_logger(), "[eve_cmd_gate] onStateMachine: %d", service_layer_state_);
+
+  // Keep the flag only in STATE_INSTRUCT_ENGAGE (304), where autoware_state_machine does not
+  // change on STOPPED -> STARTING. Otherwise clear it so that an old sound_done does not
+  // trigger AcceptStart before the next sound finishes.
+  if (service_layer_state_ != StateMachine::STATE_INSTRUCT_ENGAGE) {
+    sound_done_for_restart_ = false;
+  }
 }
 
 void EveCmdGate::tryCallAcceptStart()
@@ -288,12 +342,20 @@ void EveCmdGate::tryCallAcceptStart()
     return;
   }
 
+  if (is_calling_accept_start_) {
+    RCLCPP_DEBUG(this->get_logger(),
+      "[eve_cmd_gate] Waiting for /api/motion/accept_start response");
+    return;
+  }
+
   RCLCPP_INFO(this->get_logger(), "[eve_cmd_gate] Call /api/motion/accept_start");
 
   if (cli_accept_start_->service_is_ready()) {
     auto request = std::make_shared<autoware_adapi_v1_msgs::srv::AcceptStart::Request>();
+    is_calling_accept_start_ = true;
     cli_accept_start_->async_send_request(request,
       [this](rclcpp::Client<autoware_adapi_v1_msgs::srv::AcceptStart>::SharedFuture future) {
+        is_calling_accept_start_ = false;
         auto response = future.get();
         RCLCPP_INFO(this->get_logger(),
           "[eve_cmd_gate] /api/motion/accept_start response: %d", response->status.success);
@@ -301,6 +363,7 @@ void EveCmdGate::tryCallAcceptStart()
           sound_done_for_restart_ = false;
           setEngageProcess(false, true);
         } else {
+          // Keep sound_done_for_restart_ to retry on the next STARTING
           RCLCPP_WARN(
             this->get_logger(),
             "[eve_cmd_gate] /api/motion/accept_start failed: %s",

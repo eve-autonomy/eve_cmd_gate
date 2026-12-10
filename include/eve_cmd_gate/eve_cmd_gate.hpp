@@ -34,12 +34,17 @@
 namespace eve_cmd_gate
 {
 
+// Test fixture class for unit tests (test/test_eve_cmd_gate.cpp)
+class EveCmdGateTest;
+
 class EveCmdGate : public rclcpp::Node
 {
 public:
   explicit EveCmdGate(const rclcpp::NodeOptions & options);
 
 private:
+  friend class EveCmdGateTest;
+
   using ExternalEngage = tier4_external_api_msgs::srv::Engage;
   using OperationModeState = autoware_adapi_v1_msgs::msg::OperationModeState;
   using RouteState = autoware_adapi_v1_msgs::msg::RouteState;
@@ -48,6 +53,7 @@ private:
   using StateSoundDone = autoware_state_machine_msgs::msg::StateSoundDone;
   using HazardStatusStamped = tier4_external_api_msgs::msg::HazardStatusStamped;
   using MotionState = autoware_adapi_v1_msgs::msg::MotionState;
+  using StateMachine = autoware_state_machine_msgs::msg::StateMachine;
 
   // Callback group
   rclcpp::CallbackGroup::SharedPtr callback_group_service_;
@@ -61,6 +67,7 @@ private:
   rclcpp::Subscription<StateSoundDone>::SharedPtr sub_engage_sound_done_;
   rclcpp::Subscription<HazardStatusStamped>::SharedPtr sub_emergency_holding_;
   rclcpp::Subscription<MotionState>::SharedPtr sub_motion_state_;
+  rclcpp::Subscription<StateMachine>::SharedPtr sub_state_machine_;
 
   // Publisher
   rclcpp::Publisher<eve_cmd_gate_msgs::msg::EngageRequestState>::SharedPtr pub_state_;
@@ -92,6 +99,8 @@ private:
   Route routing_route_;
   uint16_t motion_state_;
   bool sound_done_for_restart_;
+  uint16_t service_layer_state_;     // latest service_layer_state of autoware_state_machine
+  bool is_calling_accept_start_;     // waiting for /api/motion/accept_start response
 
   // Callback
   void execEngageProcess(
@@ -106,6 +115,7 @@ private:
   void onStateSoundDone(const StateSoundDone::SharedPtr msg);
   void onHazardStatusStamped(const HazardStatusStamped::SharedPtr msg);
   void onMotionState(const MotionState::SharedPtr msg);
+  void onStateMachine(const StateMachine::SharedPtr msg);
   void tryCallAcceptStart();
 
   // Class Method
