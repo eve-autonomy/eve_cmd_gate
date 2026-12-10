@@ -37,6 +37,25 @@ rclcpp_components_register_node(eve_cmd_gate
   PLUGIN "eve_cmd_gate::EveCmdGate"
   EXECUTABLE eve_cmd_gate_node)
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_ros REQUIRED)
+
+  # Unit test of eve_cmd_gate (run with an isolated ROS_DOMAIN_ID)
+  ament_add_ros_isolated_gtest(test_eve_cmd_gate
+    test/test_eve_cmd_gate.cpp
+  )
+  target_include_directories(test_eve_cmd_gate PRIVATE include)
+  target_link_libraries(test_eve_cmd_gate eve_cmd_gate)
+  ament_target_dependencies(test_eve_cmd_gate
+    rclcpp
+    autoware_adapi_v1_msgs
+    autoware_state_machine_msgs
+    tier4_external_api_msgs
+    tier4_api_utils
+    eve_cmd_gate_msgs
+  )
+endif()
+
 ament_auto_package(INSTALL_TO_SHARE
   launch
 )
